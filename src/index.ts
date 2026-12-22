@@ -288,27 +288,60 @@ async function spawnCli(bin: string, args: string[], envVars: Record<string, str
   // Merge auth env vars into process env
   const spawnEnv = { ...process.env, ...envVars };
 
-  const child = userShell
-    ? spawn(
-        userShell,
-        ['-l', '-c', 'exec "$@"', 'ccsc', resolvedBin, ...args],
-        { stdio: 'inherit', env: spawnEnv }
-      )
-    : spawn(resolvedBin, args, {
-        stdio: 'inherit',
-        shell: process.platform === 'win32',
-        env: spawnEnv,
-      });
+  // On Windows, setRawMode(false) only restores console mode flags; Node
+  // still holds the stdin handle, which deadlocks against the child when it
+  // calls SetConsoleMode at startup (issue #3). Release the handle so the
+  // child gets exclusive console access. Unix keeps the existing behavior.
+  if (process.platform === 'win32') {
+    if (process.stdin.isTTY && typeof process.stdin.setRawMode === 'function') {
+      try { process.stdin.setRawMode(false); } catch { /* already restored */ }
+    }
+    try { process.stdin.destroy(); } catch { /* already destroyed */ }
+  }
 
-  child.on('error', (err) => {
-    console.error(`Failed to start ${bin}:`, err.message);
-    console.error(`Please ensure ${bin} is installed and in your PATH.`);
-    process.exit(1);
-  });
+  const spawnOnce = (useShell: boolean) =>
+    userShell
+      ? spawn(
+          userShell,
+          ['-l', '-c', 'exec "$@"', 'ccsc', resolvedBin, ...args],
+          { stdio: 'inherit', env: spawnEnv }
+        )
+      : spawn(resolvedBin, args, {
+          stdio: 'inherit',
+          shell: useShell,
+          env: spawnEnv,
+        });
 
-  child.on('exit', (code) => {
-    process.exit(code || 0);
-  });
+  // Spawn the binary directly instead of wrapping it in cmd.exe via
+  // shell:true, which adds a stdin proxy and worsens the freeze (issue #3).
+  // Fall back to shell:true once if direct spawn fails, e.g. when the CLI is
+  // an npm .cmd shim that CreateProcess cannot launch on its own.
+  let child = spawnOnce(false);
+  let retriedWithShell = false;
+
+  const attachHandlers = (proc: import('child_process').ChildProcess) => {
+    proc.on('error', (err) => {
+      if (
+        process.platform === 'win32' &&
+        !userShell &&
+        !retriedWithShell
+      ) {
+        retriedWithShell = true;
+        child = spawnOnce(true);
+        attachHandlers(child);
+        return;
+      }
+      console.error(`Failed to start ${bin}:`, err.message);
+      console.error(`Please ensure ${bin} is installed and in your PATH.`);
+      process.exit(1);
+    });
+
+    proc.on('exit', (code) => {
+      process.exit(code || 0);
+    });
+  };
+
+  attachHandlers(child);
 
   return child;
 }
